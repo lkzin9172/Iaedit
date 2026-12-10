@@ -15,7 +15,7 @@ from pathlib import Path
 
 import requests
 import yt_dlp
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
@@ -63,7 +63,7 @@ def run(cmd):
     return r.stdout
 
 
-def tool_plan(prompt: str) -> dict:
+def tool_plan(prompt: str, job=None) -> dict:
     """Cérebro: Gemini decide buscas, quantidade e tamanho dos cortes."""
     default = {
         "title": prompt,
@@ -72,6 +72,8 @@ def tool_plan(prompt: str) -> dict:
         "clip_seconds": 3.0,
     }
     if not GEMINI_API_KEY:
+        if job:
+            log(job, "Sem GEMINI_API_KEY: usando plano padrão")
         return default
 
     instr = (
@@ -104,7 +106,8 @@ def tool_plan(prompt: str) -> dict:
             "clip_seconds": max(1.5, min(float(data.get("clip_seconds", 3)), 5)),
         }
     except Exception as e:
-        print("Gemini falhou, usando plano padrão:", e, flush=True)
+        if job:
+            log(job, f"Gemini falhou ({str(e)[:150]}). Usando plano padrão.")
         return default
 
 
@@ -215,55 +218,62 @@ def tool_add_music(video: str, dst: str):
 
 
 # ---------- Agente (orquestra as ferramentas) ----------
-def run_job(job_id: str, prompt: str):
+def download_sources(job, plan, prompt, folder):
+    sources = []
+    job["status"] = "baixando"
+    for q in plan["queries"]:
+        if len(sources) >= 6:
+            break
+        try:
+            urls = tool_search_youtube(q, 4)
+        except Exception as e:
+            log(job, f"Busca falhou ({q}): {str(e)[:120]}")
+            continue
+        for u in urls[:2]:
+            try:
+                p = tool_download_youtube(u, folder)
+                if p:
+                    sources.append(p)
+                    log(job, f"Baixado {len(sources)}")
+            except Exception as e:
+                log(job, f"Download falhou: {str(e)[:120]}")
+            if len(sources) >= 6:
+                break
+    if len(sources) < 2:
+        log(job, "YouTube bloqueou ou falhou. Tentando Pexels...")
+        try:
+            sources += tool_pexels(prompt, folder, 5)
+        except Exception as e:
+            log(job, f"Pexels falhou: {str(e)[:120]}")
+    return sources
+
+
+def run_job(job_id: str, prompt: str, uploaded=None):
     job = JOBS[job_id]
     folder = WORK / job_id
     folder.mkdir(parents=True, exist_ok=True)
     with LOCK:
         try:
             job["status"] = "planejando"
-            plan = tool_plan(prompt)
+            plan = tool_plan(prompt, job)
             log(job, f"Plano: {plan['clips']} cortes de {plan['clip_seconds']}s")
-            log(job, "Buscas: " + " | ".join(plan["queries"]))
 
-            job["status"] = "baixando"
-            sources = []
-            for q in plan["queries"]:
-                if len(sources) >= 6:
-                    break
-                try:
-                    urls = tool_search_youtube(q, 4)
-                except Exception as e:
-                    log(job, f"Busca falhou ({q}): {str(e)[:120]}")
-                    continue
-                for u in urls[:2]:
-                    try:
-                        p = tool_download_youtube(u, folder)
-                        if p:
-                            sources.append(p)
-                            log(job, f"Baixado {len(sources)}")
-                    except Exception as e:
-                        log(job, f"Download falhou: {str(e)[:120]}")
-                    if len(sources) >= 6:
-                        break
-
-            if len(sources) < 2:
-                log(job, "YouTube bloqueou ou falhou. Tentando Pexels...")
-                try:
-                    sources += tool_pexels(prompt, folder, 5)
-                except Exception as e:
-                    log(job, f"Pexels falhou: {str(e)[:120]}")
+            if uploaded:
+                sources = list(uploaded)
+                log(job, f"Usando {len(sources)} vídeo(s) enviado(s) por você")
+            else:
+                log(job, "Buscas: " + " | ".join(plan["queries"]))
+                sources = download_sources(job, plan, prompt, folder)
 
             if not sources:
                 raise RuntimeError(
-                    "Não consegui baixar nenhum vídeo. O YouTube costuma bloquear "
-                    "servidores. Configure PEXELS_API_KEY ou use outro host."
+                    "Não consegui baixar nenhum vídeo. O YouTube bloqueia servidores. "
+                    "Envie seus próprios vídeos pelo botão de enviar."
                 )
 
             job["status"] = "editando"
             seconds = plan["clip_seconds"]
-            max_clips = int(MAX_VIDEO_SECONDS // seconds)
-            n = min(plan["clips"], max_clips)
+            n = min(plan["clips"], int(MAX_VIDEO_SECONDS // seconds))
             segments = []
             for i in range(n):
                 src = sources[i % len(sources)]
@@ -319,6 +329,32 @@ def create_job(body: JobIn, x_token: str = Header(default="")):
     JOBS[job_id] = {"id": job_id, "status": "na fila", "log": [], "video": None,
                     "error": None, "created": time.time()}
     threading.Thread(target=run_job, args=(job_id, prompt), daemon=True).start()
+    return {"id": job_id}
+
+
+@app.post("/jobs/upload")
+def create_job_upload(
+    prompt: str = Form(...),
+    files: list[UploadFile] = File(...),
+    x_token: str = Header(default=""),
+):
+    check_token(x_token)
+    job_id = uuid.uuid4().hex[:10]
+    folder = WORK / job_id
+    folder.mkdir(parents=True, exist_ok=True)
+    saved = []
+    for i, f in enumerate(files[:8]):
+        ext = Path(f.filename or "").suffix.lower() or ".mp4"
+        dest = folder / f"up_{i}{ext}"
+        with open(dest, "wb") as out:
+            shutil.copyfileobj(f.file, out)
+        saved.append(str(dest))
+    if not saved:
+        raise HTTPException(400, "Nenhum vídeo enviado")
+    JOBS[job_id] = {"id": job_id, "status": "na fila", "log": [], "video": None,
+                    "error": None, "created": time.time()}
+    threading.Thread(target=run_job, args=(job_id, prompt.strip() or "edit", saved),
+                     daemon=True).start()
     return {"id": job_id}
 
 
