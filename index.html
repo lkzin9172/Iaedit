@@ -18,6 +18,8 @@
 <body>
 <h1>🎬 Edit AI</h1>
 <textarea id="p" placeholder="Ex: faz um edit do Neymar"></textarea>
+<label style="display:block;margin-top:10px;font-size:14px;color:#aaa">Seus vídeos (opcional, até 8). Se enviar, a IA usa eles em vez de buscar no YouTube:</label>
+<input id="f" type="file" accept="video/*" multiple style="width:100%;margin-top:6px;color:#ccc">
 <button id="b" onclick="go()">Gerar edit</button>
 <div id="status"></div>
 <div id="log"></div>
@@ -28,7 +30,16 @@ async function go(){
   const prompt=document.getElementById('p').value.trim(); if(!prompt)return;
   b.disabled=true; v.style.display='none'; s.textContent='Enviando...'; l.textContent='';
   try{
-    const r=await fetch('/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt})});
+    const files=document.getElementById('f').files;
+    let r;
+    if(files.length){
+      const fd=new FormData(); fd.append('prompt',prompt);
+      for(const f of files) fd.append('files',f);
+      s.textContent='Enviando vídeos...';
+      r=await fetch('/jobs/upload',{method:'POST',body:fd});
+    } else {
+      r=await fetch('/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt})});
+    }
     const {id}=await r.json();
     while(true){
       await new Promise(x=>setTimeout(x,3000));
