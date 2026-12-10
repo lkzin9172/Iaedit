@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="pt-br">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edit AI</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#0f0f14;color:#eee;margin:0;padding:20px;max-width:560px;margin:auto}
+  h1{font-size:22px}
+  textarea{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid #333;background:#1a1a22;color:#fff;font-size:16px;min-height:80px}
+  button{width:100%;padding:14px;margin-top:10px;border:0;border-radius:10px;background:#7c5cff;color:#fff;font-size:16px;font-weight:600}
+  button:disabled{opacity:.5}
+  #status{margin:14px 0;font-weight:600}
+  #log{font-size:12px;color:#999;white-space:pre-wrap}
+  video{width:100%;border-radius:12px;margin-top:12px}
+</style>
+</head>
+<body>
+<h1>🎬 Edit AI</h1>
+<textarea id="p" placeholder="Ex: faz um edit do Neymar"></textarea>
+<button id="b" onclick="go()">Gerar edit</button>
+<div id="status"></div>
+<div id="log"></div>
+<video id="v" controls playsinline style="display:none"></video>
+<script>
+async function go(){
+  const b=document.getElementById('b'),s=document.getElementById('status'),l=document.getElementById('log'),v=document.getElementById('v');
+  const prompt=document.getElementById('p').value.trim(); if(!prompt)return;
+  b.disabled=true; v.style.display='none'; s.textContent='Enviando...'; l.textContent='';
+  try{
+    const r=await fetch('/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt})});
+    const {id}=await r.json();
+    while(true){
+      await new Promise(x=>setTimeout(x,3000));
+      const j=await (await fetch('/jobs/'+id)).json();
+      s.textContent='Status: '+j.status; l.textContent=j.log.join('\n');
+      if(j.status==='pronto'){v.src=j.video;v.style.display='block';break}
+      if(j.status==='erro'){s.textContent='Erro: '+j.error;break}
+    }
+  }catch(e){s.textContent='Erro: '+e}
+  b.disabled=false;
+}
+</script>
+</body>
+</html>
